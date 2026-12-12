@@ -11,6 +11,7 @@ import {
   CommandRequest 
 } from '@/types/scada';
 import { SimulationEngine } from '@/services/simulationEngine';
+import { rankTopologies } from '@/services/topologyModel';
 
 interface ScadaStoreState {
   // Scenario & Playback Controls
@@ -19,6 +20,8 @@ interface ScadaStoreState {
   tick: number;
   /** When true the controller re-picks the topology itself as conditions change. */
   autoMode: boolean;
+  /** Panels the operator has forced into shade, as panelId -> depth 0..1. */
+  shadedPanels: Record<string, number>;
   selectedAssetId: string | null; // e.g. 'PV5' or '3S2P' for cross-highlighting
 
   // SCADA Data Objects
@@ -34,6 +37,7 @@ interface ScadaStoreState {
   // Actions
   setScenario: (scenario: ScenarioType) => void;
   setAutoMode: (on: boolean) => void;
+  setPanelShade: (panelId: string, depth: number | null) => void;
   togglePlay: () => void;
   nextTick: () => void;
   selectAsset: (assetId: string | null) => void;
@@ -85,6 +89,7 @@ export const useScadaStore = create<ScadaStoreState>((set, get) => {
     isPlaying: true,
     tick: 0,
     autoMode: true,
+    shadedPanels: {},
     selectedAssetId: null,
 
     telemetry: initialTelemetry,
@@ -104,7 +109,7 @@ export const useScadaStore = create<ScadaStoreState>((set, get) => {
         newTopology = '3S2P';
       }
 
-      const telemetry = SimulationEngine.generateTelemetry(newScenario, newTopology, state.tick);
+      const telemetry = SimulationEngine.generateTelemetry(newScenario, newTopology, state.tick, state.shadedPanels);
       const diagnosis = SimulationEngine.diagnoseProblems(telemetry);
       const decision = SimulationEngine.generateDecision(telemetry, diagnosis);
 
@@ -167,6 +172,13 @@ export const useScadaStore = create<ScadaStoreState>((set, get) => {
 
     setAutoMode: (on: boolean) => set({ autoMode: on }),
 
+    setPanelShade: (panelId: string, depth: number | null) => set(state => {
+      const next = { ...state.shadedPanels };
+      if (depth === null) delete next[panelId];
+      else next[panelId] = depth;
+      return { shadedPanels: next };
+    }),
+
     togglePlay: () => set(state => ({ isPlaying: !state.isPlaying })),
 
     nextTick: () => {
@@ -179,13 +191,22 @@ export const useScadaStore = create<ScadaStoreState>((set, get) => {
 
       // AUTO optimizer: the controller follows the array's condition on its own,
       // unless the operator has taken manual control or a command is in flight.
-      if (state.autoMode && !state.activeCommand) {
-        const probe = SimulationEngine.generateTelemetry(state.scenario, state.activeTopology, nextTickVal);
+      const commandInFlight = !!state.activeCommand
+        && !['COMPLETE', 'FAILED', 'ROLLBACK'].includes(state.activeCommand.state);
+      if (state.autoMode && !commandInFlight) {
+        const probe = SimulationEngine.generateTelemetry(state.scenario, state.activeTopology, nextTickVal, state.shadedPanels);
+        // Evaluate every valid topology from the same electrical model and take
+        // the one that actually computes the most power.
+        const ranked = rankTopologies(probe.panels);
+        const best = ranked[0];
+        const current = ranked.find(r => r.topology === state.activeTopology);
+        const currentPower = current ? current.power : probe.totalPower;
         const mismatch = probe.panels.some(p => p.status === 'SHADED' && p.healthIndex < 0.92);
-        const target: TopologyType = mismatch ? '3S2P' : '6P';
 
-        if (target !== state.activeTopology) {
-          const after = SimulationEngine.generateTelemetry(state.scenario, target, nextTickVal);
+        // A 2% margin stops the controller oscillating between two close options.
+        if (best && best.topology !== state.activeTopology && best.power > currentPower * 1.02) {
+          const target: TopologyType = best.topology;
+          const after = SimulationEngine.generateTelemetry(state.scenario, target, nextTickVal, state.shadedPanels);
           const gainPct = probe.totalPower > 0
             ? (after.totalPower / probe.totalPower - 1) * 100
             : 0;
@@ -211,7 +232,7 @@ export const useScadaStore = create<ScadaStoreState>((set, get) => {
         }
       }
 
-      const telemetry = SimulationEngine.generateTelemetry(state.scenario, topology, nextTickVal);
+      const telemetry = SimulationEngine.generateTelemetry(state.scenario, topology, nextTickVal, state.shadedPanels);
       const diagnosis = SimulationEngine.diagnoseProblems(telemetry);
 
       set({
@@ -291,7 +312,7 @@ export const useScadaStore = create<ScadaStoreState>((set, get) => {
       set(s => ({
         activeCommand: s.activeCommand ? { ...s.activeCommand, state: 'SAFE_ISOLATION', progressPct: 50 } : null,
         activeTopology: 'SAFE_OFF',
-        telemetry: SimulationEngine.generateTelemetry(s.scenario, 'SAFE_OFF', s.tick),
+        telemetry: SimulationEngine.generateTelemetry(s.scenario, 'SAFE_OFF', s.tick, s.shadedPanels),
         events: [
           {
             id: `SOE-BBM-${Date.now()}`,
@@ -311,7 +332,7 @@ export const useScadaStore = create<ScadaStoreState>((set, get) => {
       }));
 
       await sleep(600);
-      const newTelem = SimulationEngine.generateTelemetry(state.scenario, targetTopology, state.tick);
+      const newTelem = SimulationEngine.generateTelemetry(state.scenario, targetTopology, state.tick, state.shadedPanels);
 
       set(s => ({
         activeCommand: s.activeCommand ? { ...s.activeCommand, state: 'VERIFYING', progressPct: 90 } : null,
