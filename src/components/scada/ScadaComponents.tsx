@@ -10,6 +10,7 @@ import dynamic from 'next/dynamic';
 import { Button, Modal, Select, Skeleton, Tag, Tooltip } from 'antd';
 import { ThunderboltOutlined, ReloadOutlined, CheckCircleOutlined, WarningOutlined, CloseCircleOutlined, ClockCircleOutlined } from '@ant-design/icons';
 import { useScadaStore } from '@/store/useScadaStore';
+import { SimulationEngine } from '@/services/simulationEngine';
 import { TopologyType } from '@/types/scada';
 
 const ReactECharts = dynamic(() => import('echarts-for-react'), { ssr: false });
@@ -243,92 +244,107 @@ export function PanelLiveGrid({ panels, selectedId, onSelect }: {
 }
 
 // ─── Power Trend Chart (time-range filtered) ────────────────────────────────
-type TimeRange = 'LIVE' | '1H' | '24H' | '7D';
+type TimeRange = 'LIVE' | '1D' | '7D' | '1M' | '1Y';
 
-export function PowerTrendChart({ powerHistory }: { powerHistory: { t: number; power: number; efficiency: number }[] }) {
+const RANGE_LABEL: Record<TimeRange, string> = {
+  LIVE: 'live tail',
+  '1D': 'hourly, today',
+  '7D': 'daily, last 7 days',
+  '1M': 'daily, last 30 days',
+  '1Y': 'monthly, last 12 months',
+};
+
+export function PowerTrendChart({ powerHistory, tick }: { powerHistory: { t: number; power: number; efficiency: number }[]; tick: number }) {
   const [range, setRange] = useState<TimeRange>('LIVE');
-  const labels = powerHistory.map(h => new Date(h.t).toLocaleTimeString('en-GB', { hour12: false }));
+
+  // LIVE reads the streaming tail; every other range is its own bucketed
+  // series from the solar model, so the buttons show genuinely different data.
+  const series = range === 'LIVE'
+    ? powerHistory.map(h => ({
+        label: new Date(h.t).toLocaleTimeString('en-GB', { hour12: false }),
+        power: h.power,
+        efficiency: h.efficiency,
+      }))
+    : SimulationEngine.rangeSeries(range, tick);
+
+  const labels = series.map(s => s.label);
 
   const option = {
     backgroundColor: 'transparent',
-    animation: true, animationDuration: 400, animationEasing: 'cubicOut',
-    grid: { top: 36, right: 60, bottom: 36, left: 52 },
+    animation: true, animationDuration: 300, animationEasing: 'cubicOut',
+    grid: { top: 34, right: 58, bottom: 30, left: 50 },
     tooltip: {
-      trigger: 'axis', axisPointer: { type: 'cross', lineStyle: { color: '#1BA97F', width: 1 } },
-      backgroundColor: '#ffffff', borderColor: '#E8EEF4',
-      textStyle: { color: '#3D5166', fontSize: 12 },
+      trigger: 'axis', axisPointer: { type: 'cross', lineStyle: { color: '#12805C', width: 1 } },
+      backgroundColor: '#ffffff', borderColor: '#DDE5EC',
+      textStyle: { color: '#33475B', fontSize: 12 },
       formatter: (params: any[]) => params.map(p =>
         `${p.marker} <span style="font-weight:600">${p.seriesName}</span>: ${Number(p.value).toFixed(2)} ${p.seriesName === 'Efficiency' ? '%' : 'W'}`
       ).join('<br/>'),
     },
     legend: {
-      top: 0, right: 0, textStyle: { fontSize: 11, color: '#7A90A7' },
+      top: 0, right: 0, textStyle: { fontSize: 11, color: '#5B6B7A' },
       icon: 'roundRect', itemWidth: 12, itemHeight: 6,
     },
     xAxis: {
       data: labels,
-      axisLabel: { color: '#A8BDD0', fontSize: 9, rotate: range === 'LIVE' ? 0 : 20 },
-      axisLine: { lineStyle: { color: '#EDF1F6' } },
+      axisLabel: { color: '#8494A3', fontSize: 9, rotate: series.length > 12 ? 40 : 0, interval: series.length > 30 ? 4 : 'auto' },
+      axisLine: { lineStyle: { color: '#E4EAF0' } },
       splitLine: { show: false },
     },
     yAxis: [
       {
-        name: 'W', nameTextStyle: { color: '#A8BDD0', fontSize: 10 },
-        axisLabel: { color: '#A8BDD0', fontSize: 10, formatter: '{value}W' },
-        splitLine: { lineStyle: { color: '#F5F7FA', type: 'dashed' } },
+        name: 'W', nameTextStyle: { color: '#8494A3', fontSize: 10 },
+        axisLabel: { color: '#8494A3', fontSize: 10, formatter: '{value}' },
+        splitLine: { lineStyle: { color: '#F2F5F8', type: 'dashed' } },
         axisLine: { show: false },
       },
       {
-        name: '%', nameTextStyle: { color: '#A8BDD0', fontSize: 10 },
+        name: '%', nameTextStyle: { color: '#8494A3', fontSize: 10 },
         max: 100, position: 'right',
-        axisLabel: { color: '#A8BDD0', fontSize: 10, formatter: '{value}%' },
+        axisLabel: { color: '#8494A3', fontSize: 10, formatter: '{value}' },
         splitLine: { show: false }, axisLine: { show: false },
       },
     ],
     series: [
       {
         name: 'Array Power', type: 'line', smooth: true, symbol: 'none', yAxisIndex: 0,
-        lineStyle: { color: '#1BA97F', width: 2.5 },
-        areaStyle: { color: { type: 'linear', x:0,y:0,x2:0,y2:1, colorStops: [
-          { offset: 0, color: 'rgba(27,169,127,0.22)' },
-          { offset: 1, color: 'rgba(27,169,127,0.02)' },
-        ]}},
-        data: powerHistory.map(h => h.power),
+        lineStyle: { color: '#12805C', width: 2 },
+        areaStyle: { color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [
+          { offset: 0, color: 'rgba(18,128,92,0.18)' },
+          { offset: 1, color: 'rgba(18,128,92,0.01)' },
+        ] } },
+        data: series.map(s => s.power),
       },
       {
         name: 'Efficiency', type: 'line', smooth: true, symbol: 'none', yAxisIndex: 1,
-        lineStyle: { color: '#4D9EFF', width: 1.5, type: 'dashed' },
-        data: powerHistory.map(h => h.efficiency),
+        lineStyle: { color: '#4A7FB5', width: 1.4, type: 'dashed' },
+        data: series.map(s => s.efficiency),
       },
     ],
-    color: ['#1BA97F', '#4D9EFF'],
+    color: ['#12805C', '#4A7FB5'],
   };
 
   return (
     <div>
-      {/* Filter Buttons */}
-      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6, marginBottom: 8 }}>
-        {(['LIVE','1H','24H','7D'] as TimeRange[]).map(r => (
-          <button key={r} className={`rv-filter-btn ${range === r ? 'active' : ''}`} onClick={() => setRange(r)}>
-            {r}
-          </button>
-        ))}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+        <span style={{ fontSize: '0.72rem', color: '#8494A3' }}>{RANGE_LABEL[range]}</span>
+        <div style={{ display: 'flex', gap: 4 }}>
+          {(['LIVE', '1D', '7D', '1M', '1Y'] as TimeRange[]).map(r => (
+            <button key={r} className={`rv-filter-btn ${range === r ? 'active' : ''}`} onClick={() => setRange(r)}>
+              {r}
+            </button>
+          ))}
+        </div>
       </div>
 
-      {powerHistory.length > 1
-        ? <ReactECharts option={option} style={{ height: 210 }} />
+      {series.length > 1
+        ? <ReactECharts option={option} style={{ height: 210 }} notMerge={true} />
         : (
-          <div style={{ height: 210, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#A8BDD0', fontSize: '0.85rem' }}>
-            Collecting live data… Play the simulation to stream readings.
+          <div style={{ height: 210, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#8494A3', fontSize: '0.85rem' }}>
+            Waiting for the first samples…
           </div>
         )
       }
-
-      {range !== 'LIVE' && (
-        <div style={{ textAlign: 'center', fontSize: '0.72rem', color: '#A8BDD0', marginTop: 6 }}>
-          Historical REST /telemetry endpoint not yet connected — showing live tail
-        </div>
-      )}
     </div>
   );
 }
