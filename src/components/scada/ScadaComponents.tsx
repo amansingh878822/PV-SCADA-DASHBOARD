@@ -183,7 +183,8 @@ export function PanelLiveGrid({ panels, selectedId, onSelect }: {
         const isFault  = p.quality === 'BAD' || p.status === 'SENSOR_FAULT';
         const isShaded = p.status === 'SHADED';
         const isSel    = selectedId === p.id;
-        const hi       = Math.round(p.healthIndex * 100);
+        // The device does not report a health index: show unknown, never a fabricated number.
+        const hi       = Number.isFinite(p.healthIndex) ? Math.round(p.healthIndex * 100) : null;
 
         return (
           <div
@@ -208,14 +209,20 @@ export function PanelLiveGrid({ panels, selectedId, onSelect }: {
             <div style={{ fontFamily: 'monospace', fontSize: '0.82rem', fontWeight: 600, color: isFault ? '#F44336' : isShaded ? '#E65100' : '#1E2A38' }}>
               <AnimatedNumber value={p.power} decimals={3} />
             </div>
-            <div style={{ fontFamily: 'monospace', fontSize: '0.82rem' }}><AnimatedNumber value={p.temperature} decimals={1} /></div>
+            <div style={{ fontFamily: 'monospace', fontSize: '0.82rem' }}>
+              {Number.isFinite(p.temperature) ? <AnimatedNumber value={p.temperature} decimals={1} /> : '—'}
+            </div>
 
             {/* Health mini bar */}
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <div style={{ flex: 1, height: 5, background: '#EDF1F6', borderRadius: 3, overflow: 'hidden' }}>
-                <div style={{ height: '100%', width: `${hi}%`, borderRadius: 3, background: hi >= 85 ? '#1BA97F' : hi >= 65 ? '#FFA726' : '#F44336' }} />
+                {hi !== null && (
+                  <div style={{ height: '100%', width: `${hi}%`, borderRadius: 3, background: hi >= 85 ? '#1BA97F' : hi >= 65 ? '#FFA726' : '#F44336' }} />
+                )}
               </div>
-              <span style={{ fontSize: '0.72rem', fontWeight: 700, color: hi >= 85 ? '#1BA97F' : hi >= 65 ? '#E65100' : '#F44336', width: 30 }}>{hi}%</span>
+              <span style={{ fontSize: '0.72rem', fontWeight: 700, color: hi === null ? '#A8BDD0' : hi >= 85 ? '#1BA97F' : hi >= 65 ? '#E65100' : '#F44336', width: 30 }}>
+                {hi === null ? '—' : `${hi}%`}
+              </span>
             </div>
 
             {/* Status tag */}
@@ -389,7 +396,19 @@ const CMD_STEPS = [
   'VALIDATING','SAFE_ISOLATION','CONFIGURING','ACTIVATING','STABILIZING','VERIFYING','COMPLETE','FAILED','ROLLBACK',
 ];
 
-export function CommandPanel() {
+interface CommandPanelProps {
+  /** Topology currently being previewed on the diagram, if any. */
+  previewTopology?: TopologyType | null;
+  /** Called when the operator picks a topology to preview (null clears it). */
+  onPreview?: (topology: TopologyType | null) => void;
+  /** Called when the operator confirms the previewed topology as a real command. */
+  onApply?: (topology: TopologyType) => void;
+  /** True while the controller is choosing the topology itself. */
+  autoMode?: boolean;
+  onToggleAuto?: () => void;
+}
+
+export function CommandPanel({ previewTopology = null, onPreview, onApply, autoMode = true, onToggleAuto }: CommandPanelProps = {}) {
   const { activeCommand, requestTopologyChange, telemetry } = useScadaStore();
   const [open, setOpen] = useState(false);
   const [target, setTarget] = useState<TopologyType>('3S2P');
@@ -421,31 +440,85 @@ export function CommandPanel() {
       <div style={{ marginBottom: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <div>
           <div className="rv-section-title">Command Panel</div>
-          <div className="rv-section-sub">Role: OPERATOR — submit topology requests</div>
+          <div className="rv-section-sub">Role: OPERATOR — click a topology to preview it, then submit a request</div>
         </div>
-        <Button
-          type="primary"
-          disabled={inFlight}
-          loading={submitting}
-          onClick={() => setOpen(true)}
-          style={{ background: '#10B981', borderColor: '#10B981', fontWeight: 600 }}
-        >
-          {inFlight ? 'In Flight…' : 'Request Change'}
-        </Button>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          {onToggleAuto && (
+            <Button size="small" onClick={onToggleAuto} title="AUTO lets the controller re-pick the topology as conditions change">
+              AUTO: {autoMode ? 'ON' : 'OFF'}
+            </Button>
+          )}
+          <Button
+            type="primary"
+            disabled={inFlight}
+            loading={submitting}
+            onClick={() => setOpen(true)}
+            style={{ background: '#10B981', borderColor: '#10B981', fontWeight: 600 }}
+          >
+            {inFlight ? 'In Flight…' : 'Request Change'}
+          </Button>
+        </div>
       </div>
 
-      {/* Current topology */}
-      <div style={{ display: 'flex', gap: 10, marginBottom: 16 }}>
-        {(['6P','2S3P','3S2P','SAFE_OFF'] as TopologyType[]).map(t => (
-          <div key={t} style={{
-            flex: 1, textAlign: 'center', padding: '10px 6px', borderRadius: 8,
-            background: t === telemetry.topology ? '#E8F7F2' : '#F5F7FA',
-            border: `1.5px solid ${t === telemetry.topology ? '#1BA97F' : '#E8EEF4'}`,
-          }}>
-            <div style={{ fontFamily: 'monospace', fontWeight: 800, color: t === telemetry.topology ? '#1BA97F' : '#7A90A7', fontSize: '0.85rem' }}>{t}</div>
-          </div>
-        ))}
+      {/* Current topology — click one to preview its wiring on the diagram */}
+      <div style={{ display: 'flex', gap: 10, marginBottom: previewTopology ? 8 : 16 }}>
+        {(['6P','2S3P','3S2P','SAFE_OFF'] as TopologyType[]).map(t => {
+          const isConfirmed = t === telemetry.topology;
+          const isPreviewed = t === previewTopology;
+          return (
+            <button
+              key={t}
+              type="button"
+              disabled={!onPreview}
+              onClick={() => { if (!onPreview) return; onPreview(isPreviewed ? null : t); }}
+              title={onPreview
+                ? (isPreviewed ? 'Clear the preview' : `Preview ${t} on the topology diagram — nothing is sent to the controller`)
+                : undefined}
+              style={{
+                flex: 1, textAlign: 'center', padding: '10px 6px', borderRadius: 8,
+                cursor: onPreview ? 'pointer' : 'default',
+                appearance: 'none', font: 'inherit',
+                background: isPreviewed ? '#FFF8E1' : isConfirmed ? '#E8F7F2' : '#F5F7FA',
+                border: isPreviewed ? '1.5px dashed #E65100' : `1.5px solid ${isConfirmed ? '#1BA97F' : '#E8EEF4'}`,
+              }}
+            >
+              <div style={{ fontFamily: 'monospace', fontWeight: 800, fontSize: '0.85rem', color: isPreviewed ? '#E65100' : isConfirmed ? '#1BA97F' : '#7A90A7' }}>{t}</div>
+              <div style={{ fontSize: '0.6rem', letterSpacing: '0.04em', marginTop: 2, color: isPreviewed ? '#E65100' : isConfirmed ? '#1BA97F' : '#A8BDD0' }}>
+                {isPreviewed ? 'PREVIEW' : isConfirmed ? 'DEVICE' : '\u00A0'}
+              </div>
+            </button>
+          );
+        })}
       </div>
+
+      {previewTopology && (
+        <div style={{
+          marginBottom: 14, padding: '8px 12px', borderRadius: 8,
+          background: '#FFF8E1', border: '1px dashed #FFB74D',
+          fontSize: '0.74rem', color: '#8D4E00',
+          display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10,
+        }}>
+          <span>
+            Preview only — the diagram shows <strong>{previewTopology}</strong>. The device still reports{' '}
+            <strong>{telemetry.topology}</strong>, and nothing has been sent to the controller.
+          </span>
+          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+            {onApply && (
+              <Button
+                size="small"
+                type="primary"
+                onClick={() => onApply(previewTopology)}
+                style={{ background: '#1BA97F', borderColor: '#1BA97F' }}
+              >
+                Apply
+              </Button>
+            )}
+            {onPreview && (
+              <Button size="small" onClick={() => onPreview(null)}>Clear</Button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* State machine progress */}
       {activeCommand && (
