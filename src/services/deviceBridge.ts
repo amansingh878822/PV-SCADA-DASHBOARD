@@ -115,8 +115,11 @@ export function useDeviceBridge() {
         if (cancelled) return;
 
         failures = 0;
+        const mapped = mapSnapshotToTelemetry(snapshot, baseUrl);
         useScadaStore.setState({
-          telemetry: mapSnapshotToTelemetry(snapshot, baseUrl),
+          telemetry: mapped,
+          // The diagram follows the device's confirmed topology, not the simulation's.
+          activeTopology: mapped.topology,
           isPlaying: false,
         });
         useDeviceStore.setState({ status: 'live', lastOkAt: Date.now(), lastError: null });
