@@ -3,8 +3,11 @@
 import React, { useState, useEffect } from 'react';
 import Header from '@/components/layout/Header';
 import Sidebar from '@/components/layout/Sidebar';
+import { useDeviceBridge } from '@/services/deviceBridge';
 
 export default function ScadaLayout({ children }: { children: React.ReactNode }) {
+  // Keeps the ESP32 link alive across every page of the shell.
+  useDeviceBridge();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
 
