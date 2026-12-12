@@ -10,6 +10,68 @@ import {
 } from '@/types/scada';
 
 export class SimulationEngine {
+  // ── Simulated site clock ────────────────────────────────────────────────
+  // One tick is one simulated minute. The day starts at 06:00 and the sun
+  // peaks around 13:00, so irradiance, temperature and every derived number
+  // move together instead of sitting on a constant.
+  // Opens mid-morning so the dashboard is never sitting at zero, then runs
+  // two simulated minutes per tick: a few real minutes cover the whole day.
+  public static readonly SIM_START_MIN = 11 * 60;
+  public static readonly MINUTES_PER_TICK = 2;
+  public static readonly TICKS_PER_DAY = 24 * 60;
+
+  public static simMinutes(tick: number): number {
+    return (this.SIM_START_MIN + tick * this.MINUTES_PER_TICK) % this.TICKS_PER_DAY;
+  }
+
+  public static clockLabel(tick: number): string {
+    const m = this.simMinutes(tick);
+    const hh = String(Math.floor(m / 60)).padStart(2, '0');
+    const mm = String(m % 60).padStart(2, '0');
+    return `${hh}:${mm}`;
+  }
+
+  /** Deterministic 0..1 hash so the same tick always yields the same weather. */
+  private static hash(n: number): number {
+    const x = Math.sin(n * 12.9898) * 43758.5453;
+    return x - Math.floor(x);
+  }
+
+  /** A passing cloud that shades one specific panel, repeated on a fixed cadence. */
+  public static cloudAt(tick: number): { active: boolean; depth: number; panel: string | null } {
+    const period = 40;
+    const idx = Math.floor(tick / period);
+    const phase = ((tick % period) + period) % period;
+    const start = 8 + Math.floor(this.hash(idx * 3.7 + 5) * 14);
+    const dur = 10 + Math.floor(this.hash(idx * 5.1 + 9) * 7);
+    if (phase < start || phase >= start + dur) return { active: false, depth: 0, panel: null };
+    const ramp = Math.sin(Math.PI * (phase - start) / dur);
+    const depth = Math.min(0.72, 0.12 + 0.62 * ramp * (0.65 + 0.35 * this.hash(idx * 11.3 + 3)));
+    const panels = ['PV1', 'PV2', 'PV3', 'PV4', 'PV5', 'PV6'];
+    const panel = panels[Math.floor(this.hash(idx * 13.7 + 7) * 6) % 6];
+    return { active: true, depth, panel };
+  }
+
+  /** Sun position -> irradiance, ambient temperature and cloud shadow. */
+  public static environment(tick: number): {
+    minutes: number;
+    sun: number;
+    irradiance: number;
+    ambientTemp: number;
+    cloud: { active: boolean; depth: number; panel: string | null };
+  } {
+    const minutes = this.simMinutes(tick);
+    // Anchored to real sunrise/sunset, not to the start time: 06:00 -> 0,
+    // 13:00 -> 1, 20:00 -> 0.
+    const dayFrac = (minutes - 6 * 60) / 840;
+    const sun = dayFrac <= 0 || dayFrac >= 1 ? 0 : Math.sin(Math.PI * dayFrac);
+    const clearSky = 1010 * Math.pow(sun, 1.12);
+    const cloud = this.cloudAt(tick);
+    const irradiance = Math.max(0, clearSky * (1 - cloud.depth));
+    const ambientTemp = 21.5 + 9.5 * sun - 2.5 * cloud.depth;
+    return { minutes, sun, irradiance, ambientTemp, cloud };
+  }
+
   // Nominal specifications for six modules
   private static readonly NOMINAL_PANEL_V = 9.8; // Volts
   private static readonly NOMINAL_PANEL_I = 0.22; // Amperes
@@ -27,15 +89,17 @@ export class SimulationEngine {
     const timestamp = new Date().toISOString();
     const noise = Math.sin(tick * 0.2) * 0.015;
 
-    // Base irradiance & temperature
-    let baseIrradiance = 980 + Math.sin(tick * 0.05) * 20; // W/m²
-    let baseTemp = 28 + Math.cos(tick * 0.03) * 1.5; // °C
+    // One site clock drives the whole page: sun position, ambient temperature,
+    // and a deterministic cloud field that shades one specific panel.
+    const env = SimulationEngine.environment(tick);
+    let baseIrradiance = env.irradiance; // W/m²
+    let baseTemp = env.ambientTemp; // °C
 
     if (scenario === 'IRRADIANCE_VARIATION') {
-      baseIrradiance = 650 + Math.sin(tick * 0.1) * 300;
+      baseIrradiance = baseIrradiance * 0.62;
     }
     if (scenario === 'TEMPERATURE_VARIATION') {
-      baseTemp = 45 + Math.sin(tick * 0.1) * 15;
+      baseTemp = baseTemp + 12;
     }
 
     const commsHealth = scenario === 'COMMUNICATION_LOSS' ? 'DISCONNECTED' : 'CONNECTED';
@@ -85,6 +149,17 @@ export class SimulationEngine {
 
     if (scenario === 'COMMUNICATION_LOSS') {
       panelConfigs.forEach(p => (p.quality = 'STALE'));
+    }
+
+    // A passing cloud shades exactly one panel.
+    if (env.cloud.panel) {
+      const cIdx = panelConfigs.findIndex(p => p.id === env.cloud.panel);
+      if (cIdx >= 0 && panelConfigs[cIdx].status === 'HEALTHY') {
+        panelConfigs[cIdx].iMult *= 1 - env.cloud.depth;
+        panelConfigs[cIdx].vMult *= 1 - env.cloud.depth * 0.25;
+        panelConfigs[cIdx].tempOffset -= 1.5;
+        panelConfigs[cIdx].status = 'SHADED';
+      }
     }
 
     // Build panel measurements
