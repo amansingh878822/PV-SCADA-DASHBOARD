@@ -218,7 +218,7 @@ export default function OverviewPage() {
                   <div className="rv-section-sub">Live telemetry stream & efficiency index</div>
                 </div>
               </div>
-              <PowerTrendChart powerHistory={powerHistory} />
+              <PowerTrendChart powerHistory={powerHistory} tick={tick} />
             </div>
           </Col>
 
