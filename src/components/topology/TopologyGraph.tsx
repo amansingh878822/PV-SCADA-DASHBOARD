@@ -2,12 +2,17 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { useScadaStore } from '@/store/useScadaStore';
+import { TopologyType } from '@/types/scada';
 
 interface Props {
   compact?: boolean;
+  /** Topology to draw. Defaults to the store's active (confirmed) topology. */
+  topology?: TopologyType;
+  /** True when drawing a requested topology the device has not confirmed yet. */
+  isPreview?: boolean;
 }
 
-export default function TopologyGraph({ compact = false }: Props) {
+export default function TopologyGraph({ compact = false, topology, isPreview = false }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rafRef = useRef<number>();
@@ -17,12 +22,14 @@ export default function TopologyGraph({ compact = false }: Props) {
 
   const { telemetry, activeTopology, selectedAssetId, selectAsset, activeCommand } = useScadaStore();
 
+  const displayTopology: TopologyType = topology ?? activeTopology;
+
   useEffect(() => {
-    if (activeTopology !== prevTopoRef.current) {
-      prevTopoRef.current = activeTopology;
+    if (displayTopology !== prevTopoRef.current) {
+      prevTopoRef.current = displayTopology;
       blendRef.current = 0;
     }
-  }, [activeTopology]);
+  }, [displayTopology]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -87,7 +94,11 @@ export default function TopologyGraph({ compact = false }: Props) {
       for (let x = 0; x < W; x += 24) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
       for (let y = 0; y < H; y += 24) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
 
-      const isSafeOff = activeTopology === 'SAFE_OFF' || activeCommand?.state === 'SAFE_ISOLATION';
+      const isSafeOff = displayTopology === 'SAFE_OFF' || activeCommand?.state === 'SAFE_ISOLATION';
+      // A preview never uses the confirmed-state green: it is drawn amber so it cannot be
+      // mistaken for the array having actually switched.
+      const lineMain   = isPreview ? '#E65100' : '#1BA97F';
+      const lineAccent = isPreview ? '#F59E0B' : '#25C593';
 
       if (isSafeOff) {
         ctx.fillStyle = 'rgba(244,67,54,0.05)';
@@ -95,37 +106,37 @@ export default function TopologyGraph({ compact = false }: Props) {
         ctx.fillStyle = '#F44336';
         ctx.font = `700 ${compact ? '10' : '11'}px monospace`;
         ctx.textAlign = 'center';
-        ctx.fillText('SAFE / OFF — ELECTRICAL ISOLATION', W / 2, H / 2);
+        ctx.fillText(isPreview ? 'SAFE / OFF — ISOLATION (PREVIEW)' : 'SAFE / OFF — ELECTRICAL ISOLATION', W / 2, H / 2);
       } else {
         ctx.globalAlpha = blendRef.current;
 
-        if (activeTopology === '3S2P') {
+        if (displayTopology === '3S2P') {
           const pv5Data = telemetry.panels.find(p => p.id === 'PV5');
-          const cA = '#1BA97F';
-          const cB = pv5Data?.status === 'SHADED' ? '#FFA726' : '#1BA97F';
+          const cA = lineMain;
+          const cB = (!isPreview && pv5Data?.status === 'SHADED') ? '#FFA726' : lineMain;
           drawPath('PV1','PV2', cA); drawPath('PV2','PV3', cA);
           drawPath('PV4','PV5', cB); drawPath('PV5','PV6', cB);
           
           const busX = pos.PV3.x + pW + 14;
           const midY = (r1Y + pH / 2 + r2Y + pH / 2) / 2;
           ctx.setLineDash([]);
-          ctx.strokeStyle = '#25C593'; ctx.lineWidth = 2.5;
+          ctx.strokeStyle = lineAccent; ctx.lineWidth = 2.5;
           ctx.beginPath(); ctx.moveTo(pos.PV3.x + pW, pos.PV3.y + pH / 2); ctx.lineTo(busX, pos.PV3.y + pH / 2); ctx.lineTo(busX, midY); ctx.stroke();
           ctx.beginPath(); ctx.moveTo(pos.PV6.x + pW, pos.PV6.y + pH / 2); ctx.lineTo(busX, pos.PV6.y + pH / 2); ctx.lineTo(busX, midY); ctx.stroke();
           ctx.beginPath(); ctx.moveTo(busX, midY); ctx.lineTo(busX + 16, midY); ctx.stroke();
-          ctx.fillStyle = '#25C593';
+          ctx.fillStyle = lineAccent;
           ctx.beginPath(); ctx.moveTo(busX+16, midY-4); ctx.lineTo(busX+24, midY); ctx.lineTo(busX+16, midY+4); ctx.fill();
-        } else if (activeTopology === '2S3P') {
+        } else if (displayTopology === '2S3P') {
           const pairs: [string,string][] = [['PV1','PV2'],['PV3','PV4'],['PV5','PV6']];
           pairs.forEach(([a,b]) => {
             const pA = pos[a]; const pB = pos[b];
-            ctx.strokeStyle = '#1BA97F'; ctx.lineWidth = 2; ctx.setLineDash([8,5]); ctx.lineDashOffset = -offsetRef.current;
+            ctx.strokeStyle = lineMain; ctx.lineWidth = 2; ctx.setLineDash([8,5]); ctx.lineDashOffset = -offsetRef.current;
             ctx.beginPath(); ctx.moveTo(pA.x+pW/2, pA.y+pH); ctx.lineTo(pB.x+pW/2, pB.y); ctx.stroke(); ctx.setLineDash([]);
           });
         } else {
           // 6P
           const topY = r1Y - 12; const botY = r2Y + pH + 10;
-          ctx.strokeStyle = '#1BA97F'; ctx.lineWidth = 1.5; ctx.setLineDash([5,4]); ctx.lineDashOffset = -offsetRef.current;
+          ctx.strokeStyle = lineMain; ctx.lineWidth = 1.5; ctx.setLineDash([5,4]); ctx.lineDashOffset = -offsetRef.current;
           ['PV1','PV2','PV3'].forEach(id => {
             ctx.beginPath(); ctx.moveTo(pos[id].x+pW/2, pos[id].y); ctx.lineTo(pos[id].x+pW/2, topY); ctx.stroke();
           });
@@ -134,10 +145,19 @@ export default function TopologyGraph({ compact = false }: Props) {
           });
           ctx.setLineDash([]); ctx.lineWidth = 2.5;
           ctx.beginPath(); ctx.moveTo(pos.PV1.x+pW/2, topY); ctx.lineTo(pos.PV3.x+pW/2, topY); ctx.stroke();
-          ctx.strokeStyle = '#25C593';
+          ctx.strokeStyle = lineAccent;
           ctx.beginPath(); ctx.moveTo(pos.PV4.x+pW/2, botY); ctx.lineTo(pos.PV6.x+pW/2, botY); ctx.stroke();
         }
         ctx.globalAlpha = 1;
+      }
+
+      // Dashed frame marks the whole drawing as a preview.
+      if (isPreview) {
+        ctx.strokeStyle = '#E65100';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([6, 4]);
+        ctx.strokeRect(2, 2, W - 4, H - 4);
+        ctx.setLineDash([]);
       }
 
       // Draw panel nodes
@@ -190,7 +210,7 @@ export default function TopologyGraph({ compact = false }: Props) {
 
     render();
     return () => { if (rafRef.current) cancelAnimationFrame(rafRef.current); };
-  }, [telemetry, activeTopology, selectedAssetId, activeCommand, compact]);
+  }, [telemetry, displayTopology, isPreview, selectedAssetId, activeCommand, compact]);
 
   const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -230,7 +250,9 @@ export default function TopologyGraph({ compact = false }: Props) {
           <span><span style={{ display:'inline-block',width:8,height:8,borderRadius:2,background:'#FFA726',marginRight:4 }}/>Shaded</span>
           <span><span style={{ display:'inline-block',width:8,height:8,borderRadius:2,background:'#F44336',marginRight:4 }}/>Fault</span>
         </div>
-        <span style={{ fontFamily:'monospace',fontWeight:700,color:'#1BA97F',fontSize:'0.8rem' }}>{activeTopology}</span>
+        <span style={{ fontFamily:'monospace',fontWeight:700,color: isPreview ? '#E65100' : '#1BA97F',fontSize:'0.8rem' }}>
+          {displayTopology}{isPreview ? ' · PREVIEW' : ''}
+        </span>
       </div>
 
       <div style={{ width: '100%', position: 'relative' }}>
