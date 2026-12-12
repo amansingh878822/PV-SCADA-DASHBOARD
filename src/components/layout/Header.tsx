@@ -8,6 +8,7 @@ import {
   ThunderboltOutlined, WifiOutlined, DisconnectOutlined,
 } from '@ant-design/icons';
 import { useScadaStore } from '@/store/useScadaStore';
+import { useDeviceStore } from '@/services/deviceBridge';
 import { ScenarioType } from '@/types/scada';
 import Link from 'next/link';
 
@@ -32,6 +33,15 @@ export default function Topbar({ onMenuClick, sidebarCollapsed }: TopbarProps) {
   const [timeStr, setTimeStr] = useState('');
   const [prevAlarmCount, setPrevAlarmCount] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const linkStatus = useDeviceStore(s => s.status);
+  // The source chip must never claim "SIM" while real device data is on screen.
+  const sourceChip: { label: string; style?: React.CSSProperties; title: string } =
+    linkStatus === 'live'
+      ? { label: 'LIVE', style: { color: '#166534', background: '#E8F5E9', border: '1px solid #A5D6A7' }, title: 'Showing live data from the ESP32' }
+      : linkStatus === 'offline'
+        ? { label: 'OFFLINE', style: { color: '#b91c1c', background: '#FFEBEE', border: '1px solid #FFCDD2' }, title: 'ESP32 unreachable — showing the simulation' }
+        : { label: 'SIM', title: 'Simulated data — no device connected' };
 
   const activeAlarms = alarms.filter(a => a.status === 'ACTIVE');
   const isCommsLost   = telemetry.commsHealth === 'DISCONNECTED';
@@ -140,10 +150,10 @@ export default function Topbar({ onMenuClick, sidebarCollapsed }: TopbarProps) {
         {/* Site / Device selector — hidden on mobile */}
         <div className="hidden md:block">
           <Select
-            defaultValue="REVARQ-PV-CTRL-01"
+            value={telemetry.deviceId}
             size="small"
             style={{ width: 170 }}
-            options={[{ value: 'REVARQ-PV-CTRL-01', label: 'REVARQ-PV-CTRL-01' }]}
+            options={[{ value: telemetry.deviceId, label: telemetry.deviceId }]}
             popupMatchSelectWidth={false}
           />
         </div>
@@ -151,8 +161,8 @@ export default function Topbar({ onMenuClick, sidebarCollapsed }: TopbarProps) {
 
       {/* Center — Scenario & Playback controls */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 1, minWidth: 0, overflow: 'hidden' }}>
-        <span className="rv-sim-badge hidden lg:inline-flex">
-          <ThunderboltOutlined style={{ fontSize: 11 }} /> SIM
+        <span className="rv-sim-badge hidden lg:inline-flex" style={sourceChip.style} title={sourceChip.title}>
+          <ThunderboltOutlined style={{ fontSize: 11 }} /> {sourceChip.label}
         </span>
 
         <Select
