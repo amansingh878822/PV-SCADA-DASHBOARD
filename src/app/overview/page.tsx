@@ -12,13 +12,16 @@ import {
 import Link from 'next/link';
 import { TopologyType } from '@/types/scada';
 import { SimulationEngine } from '@/services/simulationEngine';
+import { useDeviceStore } from '@/services/deviceBridge';
 
 export default function OverviewPage() {
   const {
     telemetry, diagnosis, decision, beforeAfter, events,
     selectedAssetId, selectAsset, nextTick, isPlaying, alarms,
-    tick, autoMode, setAutoMode, requestTopologyChange,
+    tick, autoMode, setAutoMode, requestTopologyChange, shadedPanels: forcedShade, setPanelShade,
   } = useScadaStore();
+  const linkStatus = useDeviceStore(s => s.status);
+  const deviceLive = linkStatus === 'live';
 
   // Seeded from the same clock so the trend chart is never an empty placeholder.
   const [powerHistory, setPowerHistory] = useState<{ t: number; power: number; efficiency: number }[]>(() =>
@@ -284,6 +287,33 @@ export default function OverviewPage() {
                 topology={previewTopology ?? telemetry.topology}
                 isPreview={!!previewTopology && previewTopology !== telemetry.topology}
               />
+
+              {/* Operator control: force shade onto any module */}
+              <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid #EDF1F6' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                  <span className="rv-label">Force shade on a module</span>
+                  {Object.keys(forcedShade).length > 0 && (
+                    <Button size="small" onClick={() => telemetry.panels.forEach(p => setPanelShade(p.id, null))}>
+                      Release all
+                    </Button>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {telemetry.panels.map(p => {
+                    const on = !!forcedShade[p.id];
+                    return (
+                      <Button
+                        key={p.id}
+                        size="small"
+                        onClick={() => setPanelShade(p.id, on ? null : 0.65)}
+                        style={on ? { background: '#D97706', borderColor: '#D97706', color: '#fff', fontWeight: 700 } : undefined}
+                      >
+                        {p.id}{on ? ' shaded' : ''}
+                      </Button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           </Col>
 
@@ -337,7 +367,14 @@ export default function OverviewPage() {
               <div style={{ marginTop: 14 }}>
                 <CommandPanel
                   previewTopology={previewTopology}
-                  onPreview={setPreviewTopology}
+                  onPreview={(t) => {
+                    if (!t) { setPreviewTopology(null); return; }
+                    if (t === telemetry.topology) { setPreviewTopology(null); return; }
+                    setPreviewTopology(t);
+                    // With no device attached the pick applies straight away;
+                    // a real array only previews until the operator applies it.
+                    if (!deviceLive) requestTopologyChange(t, 'Operator manual request');
+                  }}
                   autoMode={autoMode}
                   onToggleAuto={() => setAutoMode(!autoMode)}
                   onApply={(t) => { setPreviewTopology(t); requestTopologyChange(t, 'Operator manual request'); }}
