@@ -17,6 +17,8 @@ interface ScadaStoreState {
   scenario: ScenarioType;
   isPlaying: boolean;
   tick: number;
+  /** When true the controller re-picks the topology itself as conditions change. */
+  autoMode: boolean;
   selectedAssetId: string | null; // e.g. 'PV5' or '3S2P' for cross-highlighting
 
   // SCADA Data Objects
@@ -31,6 +33,7 @@ interface ScadaStoreState {
 
   // Actions
   setScenario: (scenario: ScenarioType) => void;
+  setAutoMode: (on: boolean) => void;
   togglePlay: () => void;
   nextTick: () => void;
   selectAsset: (assetId: string | null) => void;
@@ -81,6 +84,7 @@ export const useScadaStore = create<ScadaStoreState>((set, get) => {
     scenario: initialScenario,
     isPlaying: true,
     tick: 0,
+    autoMode: true,
     selectedAssetId: null,
 
     telemetry: initialTelemetry,
@@ -161,18 +165,62 @@ export const useScadaStore = create<ScadaStoreState>((set, get) => {
       });
     },
 
+    setAutoMode: (on: boolean) => set({ autoMode: on }),
+
     togglePlay: () => set(state => ({ isPlaying: !state.isPlaying })),
 
     nextTick: () => {
       const state = get();
       const nextTickVal = state.tick + 1;
-      const telemetry = SimulationEngine.generateTelemetry(state.scenario, state.activeTopology, nextTickVal);
+
+      let topology = state.activeTopology;
+      let beforeAfter = state.beforeAfter;
+      let events = state.events;
+
+      // AUTO optimizer: the controller follows the array's condition on its own,
+      // unless the operator has taken manual control or a command is in flight.
+      if (state.autoMode && !state.activeCommand) {
+        const probe = SimulationEngine.generateTelemetry(state.scenario, state.activeTopology, nextTickVal);
+        const mismatch = probe.panels.some(p => p.status === 'SHADED' && p.healthIndex < 0.92);
+        const target: TopologyType = mismatch ? '3S2P' : '6P';
+
+        if (target !== state.activeTopology) {
+          const after = SimulationEngine.generateTelemetry(state.scenario, target, nextTickVal);
+          const gainPct = probe.totalPower > 0
+            ? (after.totalPower / probe.totalPower - 1) * 100
+            : 0;
+          topology = target;
+          if (probe.totalPower > 0 && gainPct > 0.5) {
+            beforeAfter = SimulationEngine.calculateBeforeAfter(
+              Number(probe.totalPower.toFixed(2)),
+              Number(after.totalPower.toFixed(2)),
+              Number(gainPct.toFixed(1)),
+              false,
+            );
+          }
+          const autoEvent: SOEEvent = {
+            id: `SOE-AUTO-${Date.now()}`,
+            timestamp: new Date().toISOString(),
+            actor: 'CONTROLLER',
+            eventType: 'SWITCHING',
+            message: mismatch
+              ? `AUTO optimizer: mismatch detected (${probe.panels.filter(p => p.status === 'SHADED').map(p => p.id).join(', ') || 'string imbalance'}), switched ${state.activeTopology} → ${target} for ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(1)}%`
+              : `AUTO optimizer: sky clear again, returned ${state.activeTopology} → ${target} (${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(1)}%)`,
+          };
+          events = [autoEvent, ...state.events].slice(0, 60);
+        }
+      }
+
+      const telemetry = SimulationEngine.generateTelemetry(state.scenario, topology, nextTickVal);
       const diagnosis = SimulationEngine.diagnoseProblems(telemetry);
 
       set({
         tick: nextTickVal,
+        activeTopology: topology,
         telemetry,
         diagnosis,
+        beforeAfter,
+        events,
       });
     },
 
@@ -215,6 +263,7 @@ export const useScadaStore = create<ScadaStoreState>((set, get) => {
       };
 
       set({ 
+        autoMode: false,
         activeCommand: req,
         events: [
           {
