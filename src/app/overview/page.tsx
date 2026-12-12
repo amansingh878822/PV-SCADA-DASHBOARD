@@ -10,14 +10,30 @@ import {
   PowerTrendChart, TopologyTimeline, CommandPanel, AnimatedNumber,
 } from '@/components/scada/ScadaComponents';
 import Link from 'next/link';
+import { TopologyType } from '@/types/scada';
+import { SimulationEngine } from '@/services/simulationEngine';
 
 export default function OverviewPage() {
   const {
     telemetry, diagnosis, decision, beforeAfter, events,
     selectedAssetId, selectAsset, nextTick, isPlaying, alarms,
+    tick, autoMode, setAutoMode, requestTopologyChange,
   } = useScadaStore();
 
-  const [powerHistory, setPowerHistory] = useState<{ t: number; power: number; efficiency: number }[]>([]);
+  // Seeded from the same clock so the trend chart is never an empty placeholder.
+  const [powerHistory, setPowerHistory] = useState<{ t: number; power: number; efficiency: number }[]>(() =>
+    Array.from({ length: 48 }, (_, i) => {
+      const sample = SimulationEngine.generateTelemetry('NORMAL', '6P', i - 48);
+      return { t: Date.now() - (48 - i) * 1000, power: sample.totalPower, efficiency: sample.arrayEfficiency };
+    }),
+  );
+  // A topology the operator is previewing on the diagram. Never the confirmed state.
+  const [previewTopology, setPreviewTopology] = useState<TopologyType | null>(null);
+
+  // Once the device actually reports the previewed topology, the preview is done.
+  useEffect(() => {
+    if (previewTopology && previewTopology === telemetry.topology) setPreviewTopology(null);
+  }, [telemetry.topology, previewTopology]);
 
   // Simulation telemetry tick & history tracking
   useEffect(() => {
@@ -35,7 +51,11 @@ export default function OverviewPage() {
 
   const activeAlarms = alarms.filter(a => a.status === 'ACTIVE');
   const isCommsLost  = telemetry.commsHealth === 'DISCONNECTED';
-  const avgHealth    = telemetry.panels.reduce((s, p) => s + p.healthIndex, 0) / 6 * 100;
+  // Only panels that actually report a health index count; the ESP32 sends none.
+  const healthSamples = telemetry.panels.map(p => p.healthIndex).filter(Number.isFinite);
+  const avgHealth     = healthSamples.length
+    ? (healthSamples.reduce((s, v) => s + v, 0) / healthSamples.length) * 100
+    : Number.NaN;
   const shadedPanels = telemetry.panels.filter(p => p.status === 'SHADED');
   const faultPanels  = telemetry.panels.filter(p => p.quality === 'BAD' || p.status === 'SENSOR_FAULT');
   const hasIssues    = shadedPanels.length > 0 || faultPanels.length > 0 || isCommsLost;
@@ -62,7 +82,23 @@ export default function OverviewPage() {
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <span className="rv-label" style={{ margin: 0 }}>System Health:</span>
               <span style={{ fontWeight: 800, fontSize: '0.95rem', color: avgHealth >= 85 ? '#1BA97F' : '#FFA726' }}>
-                <AnimatedNumber value={avgHealth} decimals={1} unit="%" />
+                {Number.isFinite(avgHealth) ? <AnimatedNumber value={avgHealth} decimals={1} unit="%" /> : '—'}
+              </span>
+            </div>
+
+            <div style={{ width: 1, height: 16, background: '#E8EEF4' }} />
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span className="rv-label" style={{ margin: 0 }}>Site Clock:</span>
+              <span style={{ fontWeight: 800, fontSize: '0.95rem', fontFamily: 'monospace', color: '#1E2A38' }}>
+                {SimulationEngine.clockLabel(tick)}
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span className="rv-label" style={{ margin: 0 }}>Irradiance:</span>
+              <span style={{ fontWeight: 800, fontSize: '0.95rem', color: '#1E2A38' }}>
+                {Math.round(telemetry.panels[0]?.irradiance ?? 0)} W/m²
               </span>
             </div>
 
@@ -237,9 +273,17 @@ export default function OverviewPage() {
             <div className="rv-card" style={{ padding: 20, height: '100%' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
                 <div className="rv-section-title">Live Electrical Topology</div>
-                <Tag color="blue" style={{ fontFamily: 'monospace' }}>{telemetry.topology}</Tag>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <Tag color="blue" style={{ fontFamily: 'monospace' }}>DEVICE {telemetry.topology}</Tag>
+                  {previewTopology && previewTopology !== telemetry.topology && (
+                    <Tag color="orange" style={{ fontFamily: 'monospace' }}>PREVIEW {previewTopology}</Tag>
+                  )}
+                </div>
               </div>
-              <TopologyGraph />
+              <TopologyGraph
+                topology={previewTopology ?? telemetry.topology}
+                isPreview={!!previewTopology && previewTopology !== telemetry.topology}
+              />
             </div>
           </Col>
 
@@ -291,7 +335,13 @@ export default function OverviewPage() {
 
               {/* Command Panel integration */}
               <div style={{ marginTop: 14 }}>
-                <CommandPanel />
+                <CommandPanel
+                  previewTopology={previewTopology}
+                  onPreview={setPreviewTopology}
+                  autoMode={autoMode}
+                  onToggleAuto={() => setAutoMode(!autoMode)}
+                  onApply={(t) => { setPreviewTopology(t); requestTopologyChange(t, 'Operator manual request'); }}
+                />
               </div>
             </div>
           </Col>
