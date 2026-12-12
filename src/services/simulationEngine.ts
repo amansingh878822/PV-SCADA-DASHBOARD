@@ -1,3 +1,4 @@
+import { evaluateTopology } from './topologyModel';
 import { 
   PVArrayTelemetry, 
   PanelMeasurement, 
@@ -84,7 +85,8 @@ export class SimulationEngine {
   public static generateTelemetry(
     scenario: ScenarioType,
     currentTopology: TopologyType,
-    tick: number
+    tick: number,
+    forcedShade: Record<string, number> = {}
   ): PVArrayTelemetry {
     const timestamp = new Date().toISOString();
     const noise = Math.sin(tick * 0.2) * 0.015;
@@ -156,11 +158,22 @@ export class SimulationEngine {
       const cIdx = panelConfigs.findIndex(p => p.id === env.cloud.panel);
       if (cIdx >= 0 && panelConfigs[cIdx].status === 'HEALTHY') {
         panelConfigs[cIdx].iMult *= 1 - env.cloud.depth;
-        panelConfigs[cIdx].vMult *= 1 - env.cloud.depth * 0.25;
+        panelConfigs[cIdx].vMult *= 1 - env.cloud.depth * 0.62;
         panelConfigs[cIdx].tempOffset -= 1.5;
         panelConfigs[cIdx].status = 'SHADED';
       }
     }
+
+    // Operator-forced shading from the control panel.
+    Object.entries(forcedShade).forEach(([id, depth]) => {
+      const fIdx = panelConfigs.findIndex(p => p.id === id);
+      if (fIdx >= 0 && depth > 0 && panelConfigs[fIdx].status === 'HEALTHY') {
+        panelConfigs[fIdx].iMult *= 1 - depth;
+        panelConfigs[fIdx].vMult *= 1 - depth * 0.62;
+        panelConfigs[fIdx].tempOffset -= 1.5;
+        panelConfigs[fIdx].status = 'SHADED';
+      }
+    });
 
     // Build panel measurements
     const panels: PanelMeasurement[] = panelConfigs.map(pConfig => {
@@ -169,8 +182,10 @@ export class SimulationEngine {
 
       const expectedP = this.NOMINAL_PANEL_P * irrFactor * tempCoeff;
       
-      let measuredV = this.NOMINAL_PANEL_V * pConfig.vMult * tempCoeff + noise;
-      let measuredI = this.NOMINAL_PANEL_I * pConfig.iMult * irrFactor + noise * 0.01;
+      // Small independent drift on every channel, so values never sit frozen.
+      const jitter = 1 + (SimulationEngine.hash(tick * 1.7 + pConfig.id.charCodeAt(pConfig.id.length - 1) * 31) - 0.5) * 0.014;
+      let measuredV = (this.NOMINAL_PANEL_V * pConfig.vMult * tempCoeff + noise) * jitter;
+      let measuredI = (this.NOMINAL_PANEL_I * pConfig.iMult * irrFactor + noise * 0.01) * jitter;
 
       if (pConfig.quality === 'BAD') {
         measuredV = 0;
@@ -199,47 +214,12 @@ export class SimulationEngine {
       };
     });
 
-    // Calculate array totals depending on active electrical topology
-    let totalV = 0;
-    let totalI = 0;
-    let totalP = 0;
-
-    if (currentTopology === 'SAFE_OFF') {
-      totalV = 0;
-      totalI = 0;
-      totalP = 0;
-    } else if (currentTopology === '6P') {
-      // 6 in parallel: V = avg panel V, I = sum of currents
-      totalV = panels.reduce((sum, p) => sum + p.voltage, 0) / 6;
-      totalI = panels.reduce((sum, p) => sum + p.current, 0);
-      totalP = totalV * totalI;
-    } else if (currentTopology === '3S2P') {
-      // 2 parallel strings of 3 series panels each:
-      // String A (PV1, PV2, PV3), String B (PV4, PV5, PV6)
-      const stringA_I = Math.min(panels[0].current, panels[1].current, panels[2].current);
-      const stringA_V = panels[0].voltage + panels[1].voltage + panels[2].voltage;
-
-      const stringB_I = Math.min(panels[3].current, panels[4].current, panels[5].current);
-      const stringB_V = panels[3].voltage + panels[4].voltage + panels[5].voltage;
-
-      totalV = (stringA_V + stringB_V) / 2;
-      totalI = stringA_I + stringB_I;
-      totalP = stringA_V * stringA_I + stringB_V * stringB_I;
-    } else if (currentTopology === '2S3P') {
-      // 3 parallel strings of 2 series panels each
-      const str1_I = Math.min(panels[0].current, panels[1].current);
-      const str1_V = panels[0].voltage + panels[1].voltage;
-
-      const str2_I = Math.min(panels[2].current, panels[3].current);
-      const str2_V = panels[2].voltage + panels[3].voltage;
-
-      const str3_I = Math.min(panels[4].current, panels[5].current);
-      const str3_V = panels[4].voltage + panels[5].voltage;
-
-      totalV = (str1_V + str2_V + str3_V) / 3;
-      totalI = str1_I + str2_I + str3_I;
-      totalP = str1_V * str1_I + str2_V * str2_I + str3_V * str3_I;
-    }
+    // Array totals come from the electrical model, so the wiring diagram, the
+    // gain numbers and the optimizer can never disagree.
+    const electrical = evaluateTopology(currentTopology, panels);
+    const totalV = electrical.voltage;
+    const totalI = electrical.current;
+    const totalP = electrical.power;
 
     const theoreticalMax = panels.reduce((sum, p) => sum + p.expectedPower, 0);
     const arrayEfficiency = theoreticalMax > 0 ? (totalP / theoreticalMax) * 100 : 0;
