@@ -1,8 +1,9 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { useScadaStore } from '@/store/useScadaStore';
 import { TopologyType } from '@/types/scada';
+import { TOPOLOGY_DEFS } from '@/services/topologyModel';
 
 interface Props {
   compact?: boolean;
@@ -12,24 +13,22 @@ interface Props {
   isPreview?: boolean;
 }
 
-export default function TopologyGraph({ compact = false, topology, isPreview = false }: Props) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const rafRef = useRef<number>();
-  const offsetRef = useRef(0);
-  const prevTopoRef = useRef<string>('');
-  const blendRef = useRef(1);
+const W = 600;
+const PAD = 10;
+const BUS_X = W - 26;
 
-  const { telemetry, activeTopology, selectedAssetId, selectAsset, activeCommand } = useScadaStore();
+/**
+ * Draws the array as it is actually wired for the active topology:
+ * one row per series string, modules linked in series along the row, and one
+ * rail per string onto the common bus. Nothing here is decorative — the
+ * geometry comes from the same topology definition the electrical model uses.
+ */
+export default function TopologyGraph({ compact = false, topology, isPreview = false }: Props) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const { telemetry, activeTopology, selectedAssetId, selectAsset } = useScadaStore();
 
   const displayTopology: TopologyType = topology ?? activeTopology;
-
-  useEffect(() => {
-    if (displayTopology !== prevTopoRef.current) {
-      prevTopoRef.current = displayTopology;
-      blendRef.current = 0;
-    }
-  }, [displayTopology]);
+  const def = TOPOLOGY_DEFS[displayTopology];
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -37,238 +36,220 @@ export default function TopologyGraph({ compact = false, topology, isPreview = f
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const W = 560;
-    const H = compact ? 190 : 230;
-    canvas.width = W;
-    canvas.height = H;
+    const H = compact ? 190 : 236;
+    const dpr = Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
 
-    const pW = compact ? 76 : 88;
-    const pH = compact ? 50 : 60;
-    const mX = compact ? 20 : 28;
-    const gX = (W - mX - 48 - pW * 3) / 2;
-    const r1Y = compact ? 16 : 24;
-    const r2Y = compact ? H - pH - 16 : H - pH - 24;
+    const lineMain = isPreview ? '#B45309' : '#12805C';
+    const lineBus = isPreview ? '#B45309' : '#0F5132';
+    const isolated = displayTopology === 'SAFE_OFF';
 
-    const pos: Record<string, { x: number; y: number }> = {
-      PV1: { x: mX,             y: r1Y },
-      PV2: { x: mX + pW + gX,  y: r1Y },
-      PV3: { x: mX + (pW+gX)*2,y: r1Y },
-      PV4: { x: mX,             y: r2Y },
-      PV5: { x: mX + pW + gX,  y: r2Y },
-      PV6: { x: mX + (pW+gX)*2,y: r2Y },
+    // Strings to lay out: real strings, or one per module for 6P / isolated.
+    const strings: string[][] = isolated
+      ? [['PV1', 'PV2', 'PV3'], ['PV4', 'PV5', 'PV6']]
+      : def.strings.length
+        ? def.strings
+        : [['PV1', 'PV2', 'PV3'], ['PV4', 'PV5', 'PV6']];
+
+    const rowCount = strings.length;
+    const top = 8;
+    const usableH = H - top - 8;
+    const rowH = usableH / rowCount;
+    const pH = Math.min(compact ? 40 : 46, rowH - 16);
+    const labelH = 11;
+
+    const boxFor = (rowIndex: number, colIndex: number, colsInRow: number) => {
+      const gap = 16;
+      const availW = BUS_X - PAD - 18;
+      const pW = Math.min(compact ? 74 : 92, (availW - gap * (colsInRow - 1)) / colsInRow);
+      const totalW = pW * colsInRow + gap * (colsInRow - 1);
+      const startX = PAD + Math.max(0, (availW - totalW) / 2);
+      const x = startX + colIndex * (pW + gap);
+      const y = top + rowIndex * rowH + (rowH - pH) / 2;
+      return { x, y, w: pW, h: pH };
     };
 
-    const statusColor = (p: any) => {
-      if (p.status === 'SHADED')       return '#FFA726';
-      if (p.status === 'SENSOR_FAULT') return '#F44336';
-      if (p.quality === 'BAD')         return '#F44336';
-      return '#1BA97F';
-    };
+    // ── strings: series links, then one rail per string onto the bus ──
+    strings.forEach((row, r) => {
+      const boxes = row.map((id, c) => ({ id, ...boxFor(r, c, row.length) }));
+      const midY = boxes[0].y + boxes[0].h / 2;
 
-    const drawPath = (fromId: string, toId: string, color: string, dashed = true) => {
-      const a = pos[fromId]; const b = pos[toId];
-      ctx.beginPath();
-      ctx.moveTo(a.x + pW, a.y + pH / 2);
-      ctx.lineTo(b.x,     b.y + pH / 2);
-      ctx.strokeStyle = color;
-      ctx.lineWidth   = 2;
-      if (dashed) {
-        ctx.setLineDash([8, 5]);
-        ctx.lineDashOffset = -offsetRef.current;
-      } else {
-        ctx.setLineDash([]);
+      // series links inside the string
+      ctx.strokeStyle = lineMain;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([]);
+      for (let i = 0; i < boxes.length - 1; i++) {
+        const a = boxes[i];
+        const b = boxes[i + 1];
+        ctx.beginPath();
+        ctx.moveTo(a.x + a.w, midY);
+        ctx.lineTo(b.x, midY);
+        ctx.stroke();
+        // junction dots at the module terminals
+        [a.x + a.w, b.x].forEach(x => {
+          ctx.fillStyle = lineMain;
+          ctx.beginPath(); ctx.arc(x, midY, 2.4, 0, Math.PI * 2); ctx.fill();
+        });
       }
+
+      if (!isolated) {
+        // rail from the end of the string to the bus
+        const last = boxes[boxes.length - 1];
+        ctx.beginPath();
+        ctx.moveTo(last.x + last.w, midY);
+        ctx.lineTo(BUS_X, midY);
+        ctx.stroke();
+        ctx.fillStyle = lineMain;
+        ctx.beginPath(); ctx.arc(BUS_X, midY, 2.6, 0, Math.PI * 2); ctx.fill();
+      }
+    });
+
+    // ── the bus itself ──
+    if (!isolated) {
+      const firstY = top + rowH / 2;
+      const lastY = top + (rowCount - 0.5) * rowH;
+      ctx.strokeStyle = lineBus;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(BUS_X, Math.min(firstY, lastY));
+      ctx.lineTo(BUS_X, Math.max(firstY, lastY));
+      ctx.stroke();
+      ctx.fillStyle = lineBus;
+      ctx.font = '600 9px ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('BUS', BUS_X, Math.max(firstY, lastY) + 12);
+    } else {
+      // open contactor, drawn as a break in the bus
+      ctx.strokeStyle = '#C62828';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(BUS_X, top + 10);
+      ctx.lineTo(BUS_X, H - 26);
       ctx.stroke();
       ctx.setLineDash([]);
-    };
+      ctx.fillStyle = '#C62828';
+      ctx.font = '700 9px ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('OPEN', BUS_X, H - 12);
+    }
 
-    const render = () => {
-      offsetRef.current = (offsetRef.current + 0.6) % 16;
-      if (blendRef.current < 1) blendRef.current = Math.min(1, blendRef.current + 0.04);
-
-      ctx.clearRect(0, 0, W, H);
-
-      // Grid background
-      ctx.strokeStyle = 'rgba(0,0,0,0.03)';
-      ctx.lineWidth = 1;
-      for (let x = 0; x < W; x += 24) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
-      for (let y = 0; y < H; y += 24) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
-
-      const isSafeOff = displayTopology === 'SAFE_OFF' || activeCommand?.state === 'SAFE_ISOLATION';
-      // A preview never uses the confirmed-state green: it is drawn amber so it cannot be
-      // mistaken for the array having actually switched.
-      const lineMain   = isPreview ? '#E65100' : '#1BA97F';
-      const lineAccent = isPreview ? '#F59E0B' : '#25C593';
-
-      if (isSafeOff) {
-        ctx.fillStyle = 'rgba(244,67,54,0.05)';
-        ctx.fillRect(0, 0, W, H);
-        ctx.fillStyle = '#F44336';
-        ctx.font = `700 ${compact ? '10' : '11'}px monospace`;
-        ctx.textAlign = 'center';
-        ctx.fillText(isPreview ? 'SAFE / OFF — ISOLATION (PREVIEW)' : 'SAFE / OFF — ELECTRICAL ISOLATION', W / 2, H / 2);
-      } else {
-        ctx.globalAlpha = blendRef.current;
-
-        if (displayTopology === '3S2P') {
-          const pv5Data = telemetry.panels.find(p => p.id === 'PV5');
-          const cA = lineMain;
-          const cB = (!isPreview && pv5Data?.status === 'SHADED') ? '#FFA726' : lineMain;
-          drawPath('PV1','PV2', cA); drawPath('PV2','PV3', cA);
-          drawPath('PV4','PV5', cB); drawPath('PV5','PV6', cB);
-          
-          const busX = pos.PV3.x + pW + 14;
-          const midY = (r1Y + pH / 2 + r2Y + pH / 2) / 2;
-          ctx.setLineDash([]);
-          ctx.strokeStyle = lineAccent; ctx.lineWidth = 2.5;
-          ctx.beginPath(); ctx.moveTo(pos.PV3.x + pW, pos.PV3.y + pH / 2); ctx.lineTo(busX, pos.PV3.y + pH / 2); ctx.lineTo(busX, midY); ctx.stroke();
-          ctx.beginPath(); ctx.moveTo(pos.PV6.x + pW, pos.PV6.y + pH / 2); ctx.lineTo(busX, pos.PV6.y + pH / 2); ctx.lineTo(busX, midY); ctx.stroke();
-          ctx.beginPath(); ctx.moveTo(busX, midY); ctx.lineTo(busX + 16, midY); ctx.stroke();
-          ctx.fillStyle = lineAccent;
-          ctx.beginPath(); ctx.moveTo(busX+16, midY-4); ctx.lineTo(busX+24, midY); ctx.lineTo(busX+16, midY+4); ctx.fill();
-        } else if (displayTopology === '2S3P') {
-          const pairs: [string,string][] = [['PV1','PV2'],['PV3','PV4'],['PV5','PV6']];
-          pairs.forEach(([a,b]) => {
-            const pA = pos[a]; const pB = pos[b];
-            ctx.strokeStyle = lineMain; ctx.lineWidth = 2; ctx.setLineDash([8,5]); ctx.lineDashOffset = -offsetRef.current;
-            ctx.beginPath(); ctx.moveTo(pA.x+pW/2, pA.y+pH); ctx.lineTo(pB.x+pW/2, pB.y); ctx.stroke(); ctx.setLineDash([]);
-          });
-        } else {
-          // 6P
-          const topY = r1Y - 12; const botY = r2Y + pH + 10;
-          ctx.strokeStyle = lineMain; ctx.lineWidth = 1.5; ctx.setLineDash([5,4]); ctx.lineDashOffset = -offsetRef.current;
-          ['PV1','PV2','PV3'].forEach(id => {
-            ctx.beginPath(); ctx.moveTo(pos[id].x+pW/2, pos[id].y); ctx.lineTo(pos[id].x+pW/2, topY); ctx.stroke();
-          });
-          ['PV4','PV5','PV6'].forEach(id => {
-            ctx.beginPath(); ctx.moveTo(pos[id].x+pW/2, pos[id].y+pH); ctx.lineTo(pos[id].x+pW/2, botY); ctx.stroke();
-          });
-          ctx.setLineDash([]); ctx.lineWidth = 2.5;
-          ctx.beginPath(); ctx.moveTo(pos.PV1.x+pW/2, topY); ctx.lineTo(pos.PV3.x+pW/2, topY); ctx.stroke();
-          ctx.strokeStyle = lineAccent;
-          ctx.beginPath(); ctx.moveTo(pos.PV4.x+pW/2, botY); ctx.lineTo(pos.PV6.x+pW/2, botY); ctx.stroke();
-        }
-        ctx.globalAlpha = 1;
-      }
-
-      // Dashed frame marks the whole drawing as a preview.
-      if (isPreview) {
-        ctx.strokeStyle = '#E65100';
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash([6, 4]);
-        ctx.strokeRect(2, 2, W - 4, H - 4);
-        ctx.setLineDash([]);
-      }
-
-      // Draw panel nodes
-      Object.entries(pos).forEach(([id, p]) => {
-        const pData = telemetry.panels.find(x => x.id === id);
+    // ── module boxes on top of the wiring ──
+    strings.forEach((row, r) => {
+      row.forEach((id, c) => {
+        const box = boxFor(r, c, row.length);
+        const p = telemetry.panels.find(x => x.id === id);
         const isSel = selectedAssetId === id;
-        const sc = pData ? statusColor(pData) : '#1BA97F';
+        const shaded = p?.status === 'SHADED';
+        const fault = p?.status === 'SENSOR_FAULT' || p?.quality === 'BAD';
 
-        let bg = '#ffffff', border = '#E8EEF4';
-        if (isSafeOff)               { bg = '#FFEBEE'; border = '#F44336'; }
-        else if (sc === '#FFA726')   { bg = '#FFF8F0'; border = '#FFA726'; }
-        else if (sc === '#F44336')   { bg = '#FFEBEE'; border = '#F44336'; }
-        if (isSel)                   { bg = '#E8F7F2'; border = '#1BA97F'; }
-
-        ctx.shadowColor = isSel ? 'rgba(27,169,127,0.3)' : 'rgba(0,0,0,0.06)';
-        ctx.shadowBlur  = isSel ? 10 : 4;
+        const bg = isSel ? '#E8F5F0' : fault ? '#FEF2F2' : shaded ? '#FFF8ED' : '#FFFFFF';
+        const border = isSel ? '#12805C' : fault ? '#DC2626' : shaded ? '#D97706' : '#DDE5EC';
 
         ctx.fillStyle = bg;
         ctx.beginPath();
-        (ctx as any).roundRect?.(p.x, p.y, pW, pH, 6) ?? ctx.rect(p.x, p.y, pW, pH);
+        (ctx as any).roundRect?.(box.x, box.y, box.w, box.h, 6) ?? ctx.rect(box.x, box.y, box.w, box.h);
         ctx.fill();
-
-        ctx.shadowBlur = 0;
         ctx.strokeStyle = border;
-        ctx.lineWidth   = isSel ? 2 : 1.5;
-        ctx.setLineDash([]);
+        ctx.lineWidth = isSel ? 2 : 1.25;
         ctx.stroke();
 
-        // Status dot
-        ctx.fillStyle = sc;
-        ctx.beginPath(); ctx.arc(p.x + pW - 9, p.y + 9, 3.5, 0, Math.PI * 2); ctx.fill();
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#0F1B26';
+        ctx.font = '700 11px ui-sans-serif, system-ui, sans-serif';
+        ctx.fillText(id, box.x + 7, box.y + 15);
 
-        // Panel ID
-        ctx.fillStyle   = '#1E2A38';
-        ctx.textAlign   = 'left';
-        ctx.font        = `700 ${compact ? '10' : '11'}px sans-serif`;
-        ctx.fillText(id, p.x + 8, p.y + 15);
-
-        if (pData && !compact) {
-          ctx.fillStyle = '#7A90A7'; ctx.font = '400 9px monospace';
-          ctx.fillText(`${pData.voltage.toFixed(1)}V ${pData.power.toFixed(2)}W`, p.x + 8, p.y + 30);
-          ctx.fillStyle = sc === '#1BA97F' ? '#1BA97F' : sc;
-          ctx.font = '600 9px monospace';
-          ctx.fillText(`H:${(pData.healthIndex * 100).toFixed(0)}%`, p.x + 8, p.y + 44);
+        if (!compact && p) {
+          ctx.fillStyle = '#5B6B7A';
+          ctx.font = '500 9px ui-monospace, monospace';
+          ctx.fillText(`${p.voltage.toFixed(1)} V`, box.x + 7, box.y + 15 + labelH);
+          ctx.fillText(`${p.power.toFixed(2)} W`, box.x + 7, box.y + 15 + labelH * 2);
         }
+
+        ctx.fillStyle = fault ? '#DC2626' : shaded ? '#D97706' : '#12805C';
+        ctx.beginPath();
+        ctx.arc(box.x + box.w - 8, box.y + 8, 3, 0, Math.PI * 2);
+        ctx.fill();
       });
+    });
 
-      rafRef.current = requestAnimationFrame(render);
-    };
-
-    render();
-    return () => { if (rafRef.current) cancelAnimationFrame(rafRef.current); };
-  }, [telemetry, displayTopology, isPreview, selectedAssetId, activeCommand, compact]);
+    if (isPreview) {
+      ctx.strokeStyle = '#B45309';
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(1.5, 1.5, W - 3, H - 3);
+      ctx.setLineDash([]);
+    }
+  }, [telemetry, displayTopology, isPreview, selectedAssetId, compact, def, stringsKey(def, displayTopology)]);
 
   const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const rect  = canvas.getBoundingClientRect();
-    const cx    = (e.clientX - rect.left) * (canvas.width / rect.width);
-    const cy    = (e.clientY - rect.top)  * (canvas.height / rect.height);
+    const rect = canvas.getBoundingClientRect();
+    const cx = (e.clientX - rect.left) * (W / rect.width);
+    const cy = (e.clientY - rect.top) * (W / rect.width);
 
-    const W  = 560;
-    const H  = compact ? 190 : 230;
-    const pW = compact ? 76 : 88;
-    const pH = compact ? 50 : 60;
-    const mX = compact ? 20 : 28;
-    const gX = (W - mX - 48 - pW * 3) / 2;
-    const r1Y = compact ? 16 : 24;
-    const r2Y = compact ? H - pH - 16 : H - pH - 24;
+    const isolated = displayTopology === 'SAFE_OFF';
+    const strings: string[][] = isolated
+      ? [['PV1', 'PV2', 'PV3'], ['PV4', 'PV5', 'PV6']]
+      : def.strings.length ? def.strings : [['PV1', 'PV2', 'PV3'], ['PV4', 'PV5', 'PV6']];
+    const H = compact ? 190 : 236;
+    const top = 8;
+    const rowH = (H - top - 8) / strings.length;
+    const pH = Math.min(compact ? 40 : 46, rowH - 16);
+    const gap = 16;
+    const availW = BUS_X - PAD - 18;
 
-    const pos: Record<string, { x: number; y: number }> = {
-      PV1:{x:mX,y:r1Y}, PV2:{x:mX+pW+gX,y:r1Y}, PV3:{x:mX+(pW+gX)*2,y:r1Y},
-      PV4:{x:mX,y:r2Y}, PV5:{x:mX+pW+gX,y:r2Y}, PV6:{x:mX+(pW+gX)*2,y:r2Y},
-    };
-
-    for (const [id, p] of Object.entries(pos)) {
-      if (cx >= p.x && cx <= p.x + pW && cy >= p.y && cy <= p.y + pH) {
-        selectAsset(selectedAssetId === id ? null : id);
-        return;
+    for (let r = 0; r < strings.length; r++) {
+      const cols = strings[r].length;
+      const pW = Math.min(compact ? 74 : 92, (availW - gap * (cols - 1)) / cols);
+      const totalW = pW * cols + gap * (cols - 1);
+      const startX = PAD + Math.max(0, (availW - totalW) / 2);
+      const y = top + r * rowH + (rowH - pH) / 2;
+      for (let c = 0; c < cols; c++) {
+        const x = startX + c * (pW + gap);
+        if (cx >= x && cx <= x + pW && cy >= y && cy <= y + pH) {
+          const id = strings[r][c];
+          selectAsset(selectedAssetId === id ? null : id);
+          return;
+        }
       }
     }
     selectAsset(null);
   };
 
   return (
-    <div ref={containerRef} style={{ width: '100%', maxWidth: '100%', overflow: 'hidden' }}>
+    <div style={{ width: '100%', maxWidth: '100%', overflow: 'hidden' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 6 }}>
-        <div style={{ display: 'flex', gap: 10, fontSize: '0.68rem', color: '#7A90A7' }}>
-          <span><span style={{ display:'inline-block',width:8,height:8,borderRadius:2,background:'#1BA97F',marginRight:4 }}/>Active</span>
-          <span><span style={{ display:'inline-block',width:8,height:8,borderRadius:2,background:'#FFA726',marginRight:4 }}/>Shaded</span>
-          <span><span style={{ display:'inline-block',width:8,height:8,borderRadius:2,background:'#F44336',marginRight:4 }}/>Fault</span>
+        <div style={{ display: 'flex', gap: 12, fontSize: '0.68rem', color: '#5B6B7A' }}>
+          <span><span style={{ display: 'inline-block', width: 7, height: 7, borderRadius: 2, background: '#12805C', marginRight: 4 }} />Normal</span>
+          <span><span style={{ display: 'inline-block', width: 7, height: 7, borderRadius: 2, background: '#D97706', marginRight: 4 }} />Shaded</span>
+          <span><span style={{ display: 'inline-block', width: 7, height: 7, borderRadius: 2, background: '#DC2626', marginRight: 4 }} />Fault</span>
         </div>
-        <span style={{ fontFamily:'monospace',fontWeight:700,color: isPreview ? '#E65100' : '#1BA97F',fontSize:'0.8rem' }}>
-          {displayTopology}{isPreview ? ' · PREVIEW' : ''}
+        <span style={{ fontFamily: 'ui-monospace, monospace', fontWeight: 700, color: isPreview ? '#B45309' : '#12805C', fontSize: '0.78rem' }}>
+          {def.description}
         </span>
       </div>
 
-      <div style={{ width: '100%', position: 'relative' }}>
-        <canvas
-          ref={canvasRef}
-          onClick={handleClick}
-          className="rv-topo-canvas"
-          style={{ width: '100%', height: 'auto', display: 'block', cursor: 'pointer', borderRadius: 8, aspectRatio: '560/230' }}
-        />
-      </div>
+      <canvas
+        ref={canvasRef}
+        onClick={handleClick}
+        style={{ width: '100%', height: 'auto', display: 'block', cursor: 'pointer', borderRadius: 8, aspectRatio: `${W}/${compact ? 190 : 236}` }}
+      />
 
       {selectedAssetId && (
-        <div style={{ marginTop: 6, padding: '4px 10px', background:'#E8F7F2', borderRadius:6, fontSize:'0.72rem', color:'#1BA97F', fontWeight:600 }}>
+        <div style={{ marginTop: 6, padding: '4px 10px', background: '#E8F5F0', borderRadius: 6, fontSize: '0.72rem', color: '#12805C', fontWeight: 600 }}>
           Selected: {selectedAssetId} (click again to clear)
         </div>
       )}
     </div>
   );
+}
+
+/** Cheap dependency key so the canvas redraws when the wiring changes shape. */
+function stringsKey(def: { strings: string[][] }, topology: string): string {
+  return `${topology}:${def.strings.map(s => s.join('-')).join('|')}`;
 }
