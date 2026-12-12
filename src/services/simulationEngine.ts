@@ -53,6 +53,86 @@ export class SimulationEngine {
     return { active: true, depth, panel };
   }
 
+  /**
+   * Deterministic history for the chart ranges, built from the same solar
+   * model the live view uses. Every range is its own bucket series, so the
+   * four buttons show four genuinely different windows.
+   */
+  public static rangeSeries(
+    range: '1D' | '7D' | '1M' | '1Y',
+    nowTick: number,
+  ): { label: string; power: number; efficiency: number }[] {
+    const nominalArray = 6 * this.NOMINAL_PANEL_P;
+
+    const powerAt = (minutesOfDay: number, cloudFactor: number) => {
+      const dayFrac = (minutesOfDay - 6 * 60) / 840;
+      if (dayFrac <= 0 || dayFrac >= 1) return 0;
+      const sun = Math.sin(Math.PI * dayFrac);
+      const irr = 1010 * Math.pow(sun, 1.12) * cloudFactor;
+      const temp = 21.5 + 9.5 * sun;
+      const eff = (irr / 1000) * (1 - (temp - 25) * 0.004);
+      return Math.max(0, nominalArray * eff);
+    };
+
+    const cloudForDay = (dayIndex: number) => 0.70 + 0.30 * this.hash(dayIndex * 3.1 + 11);
+
+    const dayMean = (dayIndex: number) => {
+      let sum = 0, n = 0;
+      for (let m = 6 * 60; m <= 20 * 60; m += 30) { sum += powerAt(m, cloudForDay(dayIndex)); n++; }
+      return sum / Math.max(1, n);
+    };
+
+    const todayIndex = Math.floor(nowTick / (this.TICKS_PER_DAY / this.MINUTES_PER_TICK));
+
+    if (range === '1D') {
+      // Hour by hour through the current simulated day, with that day's clouds.
+      return Array.from({ length: 24 }, (_, h) => {
+        const minutes = h * 60;
+        const tickAtHour = Math.round((minutes - this.SIM_START_MIN + this.TICKS_PER_DAY) % this.TICKS_PER_DAY / this.MINUTES_PER_TICK) + nowTick - Math.floor((this.simMinutes(nowTick) - minutes + this.TICKS_PER_DAY) % this.TICKS_PER_DAY / this.MINUTES_PER_TICK);
+        const cloud = this.cloudAt(Math.max(0, tickAtHour));
+        const factor = cloud.active ? 1 - cloud.depth : 1;
+        const power = powerAt(minutes, factor);
+        return { label: `${String(h).padStart(2, '0')}:00`, power: Number(power.toFixed(2)), efficiency: Number((power / nominalArray * 100).toFixed(1)) };
+      });
+    }
+
+    if (range === '7D') {
+      const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+      const today = new Date().getDay();
+      return Array.from({ length: 7 }, (_, i) => {
+        const dayIndex = todayIndex - (6 - i);
+        const power = dayMean(dayIndex);
+        return {
+          label: days[(today - (6 - i) + 70) % 7],
+          power: Number(power.toFixed(2)),
+          efficiency: Number((power / nominalArray * 100).toFixed(1)),
+        };
+      });
+    }
+
+    if (range === '1M') {
+      return Array.from({ length: 30 }, (_, i) => {
+        const dayIndex = todayIndex - (29 - i);
+        const power = dayMean(dayIndex);
+        return {
+          label: `D${i + 1}`,
+          power: Number(power.toFixed(2)),
+          efficiency: Number((power / nominalArray * 100).toFixed(1)),
+        };
+      });
+    }
+
+    // 1Y: monthly means with a seasonal swing.
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    return months.map((label, m) => {
+      const seasonal = 0.62 + 0.38 * Math.sin(Math.PI * (m + 1.5) / 12);
+      let sum = 0;
+      for (let d = 0; d < 30; d++) sum += dayMean(todayIndex - (29 - d));
+      const power = (sum / 30) * seasonal * (0.9 + 0.2 * this.hash(m * 7.7 + 3));
+      return { label, power: Number(power.toFixed(2)), efficiency: Number((power / nominalArray * 100).toFixed(1)) };
+    });
+  }
+
   /** Sun position -> irradiance, ambient temperature and cloud shadow. */
   public static environment(tick: number): {
     minutes: number;
