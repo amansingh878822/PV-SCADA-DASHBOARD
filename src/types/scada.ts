@@ -40,7 +40,7 @@ export interface PanelMeasurement {
   irradiance: number; // W/m²
   expectedPower: number; // W (Reference under irradiance/temp)
   healthIndex: number; // H_i = P_i / P_expected (0.0 to 1.0)
-  status: 'HEALTHY' | 'DEGRADED' | 'CRITICAL' | 'SHADED' | 'SENSOR_FAULT';
+  status: 'HEALTHY' | 'DEGRADED' | 'CRITICAL' | 'SHADED' | 'SENSOR_FAULT' | 'OFF';
   quality: DataQuality;
   source: string; // e.g. 'INA219-PV5'
   timestamp: string;
